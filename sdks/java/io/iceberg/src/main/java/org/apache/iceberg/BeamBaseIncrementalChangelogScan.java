@@ -125,14 +125,14 @@ public class BeamBaseIncrementalChangelogScan
     // Build per-snapshot delete file indexes for added deletes
     Map<Long, DeleteFileIndex> addedDeletesBySnapshot = buildAddedDeleteIndexes(changelogSnapshots);
 
-    // Check if existing delete index is needed for equality deletes
-    boolean hasEqualityDeletes =
-        addedDeletesBySnapshot.values().stream()
-            .anyMatch(index -> !index.isEmpty() && index.hasEqualityDeletes());
+    // A delete of any kind can name a row that an earlier delete already removed (a deletion vector
+    // repeats the positions of the one it replaces), so added deletes are read against earlier ones
+    boolean hasAddedDeletes =
+        addedDeletesBySnapshot.values().stream().anyMatch(index -> !index.isEmpty());
 
-    // Build existing index early if needed for equality deletes, otherwise use lazy initialization
+    // Build existing index early if needed for added deletes, otherwise use lazy initialization
     DeleteFileIndex existingDeleteIndex =
-        hasEqualityDeletes ? buildExistingDeleteIndexTracked(fromSnapshotIdExclusive) : EMPTY;
+        hasAddedDeletes ? buildExistingDeleteIndexTracked(fromSnapshotIdExclusive) : EMPTY;
 
     ManifestGroup manifestGroup =
         new ManifestGroup(table().io(), newDataManifests, ImmutableList.of())
