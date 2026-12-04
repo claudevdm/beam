@@ -19,6 +19,8 @@ package org.apache.beam.sdk.io.iceberg;
 
 import static org.apache.beam.sdk.io.iceberg.FilterUtils.convert;
 import static org.apache.beam.sdk.io.iceberg.FilterUtils.getReferencedFieldNames;
+import static org.apache.iceberg.expressions.Expressions.alwaysFalse;
+import static org.apache.iceberg.expressions.Expressions.alwaysTrue;
 import static org.apache.iceberg.expressions.Expressions.and;
 import static org.apache.iceberg.expressions.Expressions.equal;
 import static org.apache.iceberg.expressions.Expressions.greaterThan;
@@ -39,9 +41,11 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -65,7 +69,7 @@ import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.Expression;
-import org.apache.iceberg.expressions.Expression.Operation;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.expressions.Or;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.types.Type;
@@ -579,6 +583,147 @@ public class FilterUtilsTest {
   }
 
   @Test
+  public void testDecimalLiteralsAtAnotherScale() {
+    TestCase.expecting(in("d", Arrays.asList(new BigDecimal("2.00"), new BigDecimal("3.50"))))
+        .fromFilter("\"d\" IN (2, 3.5)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(notIn("d", Arrays.asList(new BigDecimal("2.00"), new BigDecimal("3.50"))))
+        .fromFilter("\"d\" NOT IN (2, 3.5)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(greaterThan("d", new BigDecimal("3.00")))
+        .fromFilter("\"d\" > 3")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(greaterThan("d", new BigDecimal("3.00")))
+        .fromFilter("3 < \"d\"")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(equal("d", new BigDecimal("2.00")))
+        .fromFilter("\"d\" = 2.000")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(lessThanOrEqual("d", new BigDecimal("-150.00")))
+        .fromFilter("\"d\" <= -1.5E2")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+  }
+
+  @Test
+  public void testDecimalLiteralsBetweenColumnValues() {
+    TestCase.expecting(greaterThan("d", new BigDecimal("1.55")))
+        .fromFilter("\"d\" > 1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(lessThanOrEqual("d", new BigDecimal("1.55")))
+        .fromFilter("\"d\" <= 1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(greaterThanOrEqual("d", new BigDecimal("1.56")))
+        .fromFilter("\"d\" >= 1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(lessThan("d", new BigDecimal("1.56")))
+        .fromFilter("\"d\" < 1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(greaterThan("d", new BigDecimal("-1.56")))
+        .fromFilter("\"d\" > -1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(lessThan("d", new BigDecimal("-1.55")))
+        .fromFilter("\"d\" < -1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(greaterThan("d", new BigDecimal("1.55")))
+        .fromFilter("1.555 < \"d\"")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(lessThan("d", new BigDecimal("1.56")))
+        .fromFilter("1.555 > \"d\"")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysFalse())
+        .fromFilter("\"d\" = 1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysTrue())
+        .fromFilter("\"d\" <> 1.555")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(in("d", Arrays.asList(new BigDecimal("2.00"))))
+        .fromFilter("\"d\" IN (2, 2.005)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(notIn("d", Arrays.asList(new BigDecimal("2.00"), new BigDecimal("3.00"))))
+        .fromFilter("\"d\" NOT IN (2, 2.005, 3)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysFalse())
+        .fromFilter("\"d\" IN (2.005, 3.001)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysTrue())
+        .fromFilter("\"d\" NOT IN (2.005, 3.001)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+  }
+
+  @Test
+  public void testDecimalLiteralsOutsideColumnRange() {
+    // the largest value of decimal(9, 2) is 9999999.99
+    TestCase.expecting(alwaysTrue())
+        .fromFilter("\"d\" < 9999999.995")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysFalse())
+        .fromFilter("\"d\" >= 9999999.995")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(lessThanOrEqual("d", new BigDecimal("9999999.99")))
+        .fromFilter("\"d\" <= 9999999.99")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysTrue())
+        .fromFilter("\"d\" < 1E+1000000")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysFalse())
+        .fromFilter("\"d\" > 1E+1000000")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysFalse())
+        .fromFilter("\"d\" = 1E+1000000")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysTrue())
+        .fromFilter("\"d\" <> 1E+1000000")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(notNull("d"))
+        .fromFilter("\"d\" > -1E+1000000")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(notNull("d"))
+        .fromFilter("-1E+1000000 < \"d\"")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(isNull("d"))
+        .fromFilter("\"d\" < -1E+1000000")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(in("d", Arrays.asList(new BigDecimal("2.00"))))
+        .fromFilter("\"d\" IN (2, 1E+1000000)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+    TestCase.expecting(alwaysTrue())
+        .fromFilter("\"d\" NOT IN (1E+1000000, -1E+1000000)")
+        .withSchema(DECIMAL_SCHEMA)
+        .validate();
+  }
+
+  @Test
   public void testNotIn() {
     // string
     TestCase.expecting(notIn("field_1", Arrays.asList("xyz", "abc", "123", "foo")))
@@ -806,6 +951,9 @@ public class FilterUtilsTest {
   private static final Expression IN = in("field_9", Arrays.asList("xyz", "abc", "123", "foo"));
   private static final Expression NOT_IN = notIn("field_10", Arrays.asList(1, 2, 3, 4, 5));
 
+  private static final Schema DECIMAL_SCHEMA =
+      new Schema(required(1, "d", Types.DecimalType.of(9, 2)));
+
   private static final Schema SCHEMA =
       new Schema(
           required(1, "field_1", Types.StringType.get()),
@@ -822,6 +970,9 @@ public class FilterUtilsTest {
   private static void checkEquals(Expression expectedExpr, Expression actualExpr) {
     if (expectedExpr instanceof UnboundPredicate) {
       assertTrue(actualExpr instanceof UnboundPredicate);
+    } else if (expectedExpr == alwaysTrue() || expectedExpr == alwaysFalse()) {
+      assertEquals(expectedExpr, actualExpr);
+      return;
     } else if (expectedExpr instanceof And) {
       assertTrue(actualExpr instanceof And);
       checkEqualsAnd((And) expectedExpr, (And) actualExpr);
@@ -836,13 +987,19 @@ public class FilterUtilsTest {
     UnboundPredicate<?> actual = (UnboundPredicate<?>) actualExpr;
     assertEquals(expected.op(), actual.op());
     assertEquals(expected.ref().name(), actual.ref().name());
+    assertEquals(literalValues(expected), literalValues(actual));
+  }
 
-    ImmutableSet<Operation> inOperations = ImmutableSet.of(Operation.IN, Operation.NOT_IN);
-    if (inOperations.contains(expected.op())) {
-      assertEquals(expected.literals(), actual.literals());
-    } else {
-      assertEquals(expected.literal(), actual.literal());
+  /** Values rather than literals: Literal.equals ignores a decimal's scale. */
+  private static @Nullable List<Object> literalValues(UnboundPredicate<?> predicate) {
+    if (predicate.literals() == null) {
+      return null;
     }
+    List<Object> values = new ArrayList<>();
+    for (Literal<?> literal : predicate.literals()) {
+      values.add(literal.value());
+    }
+    return values;
   }
 
   private static void checkEqualsAnd(And expected, And actual) {

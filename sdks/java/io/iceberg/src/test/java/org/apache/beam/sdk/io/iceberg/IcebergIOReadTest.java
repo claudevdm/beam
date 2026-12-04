@@ -33,7 +33,9 @@ import static org.junit.Assume.assumeTrue;
 
 import java.io.File;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -64,6 +66,7 @@ import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Immuta
 import org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.collect.Lists;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
@@ -414,6 +417,115 @@ public class IcebergIOReadTest {
               assertThat(rows, containsInAnyOrder(dropFilter.filter(originalRows).toArray()));
               return null;
             });
+
+    testPipeline.run();
+  }
+
+  /**
+   * Filters on a decimal column with literals at another scale than the column's, in IN, NOT IN and
+   * comparisons, exact at the column's scale or between two of its values.
+   */
+  @Test
+  public void testDecimalFilterWithLiteralsAtAnotherScale() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    Table table =
+        createDecimalTable(tableId, PartitionSpec.unpartitioned(), "2.00", "5.00", "3.10");
+
+    readIdsWithFilters(
+        tableId,
+        table,
+        ImmutableMap.of(
+            "\"d\" IN (2, 3)", ImmutableList.of(1L),
+            "\"d\" NOT IN (2, 3)", ImmutableList.of(2L, 3L),
+            "\"d\" > 3", ImmutableList.of(2L, 3L),
+            "\"d\" > 3.005", ImmutableList.of(2L, 3L)));
+  }
+
+  /** The bucket transform hashes the literal's unscaled value. */
+  @Test
+  public void testDecimalFilterOnBucketPartitionedTable() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    PartitionSpec spec = PartitionSpec.builderFor(DECIMAL_TABLE_SCHEMA).bucket("d", 16).build();
+    Table table = createDecimalTable(tableId, spec, "2.00", "3.00", "5.00");
+
+    readIdsWithFilters(
+        tableId,
+        table,
+        ImmutableMap.of(
+            "\"d\" = 2", ImmutableList.of(1L),
+            "\"d\" IN (2, 3)", ImmutableList.of(1L, 2L)));
+  }
+
+  /** The truncate transform works on the literal's unscaled value. */
+  @Test
+  public void testDecimalFilterOnTruncatePartitionedTable() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    PartitionSpec spec = PartitionSpec.builderFor(DECIMAL_TABLE_SCHEMA).truncate("d", 10).build();
+    Table table = createDecimalTable(tableId, spec, "1.50", "1.59", "2.50");
+
+    readIdsWithFilters(
+        tableId,
+        table,
+        ImmutableMap.of(
+            "\"d\" < 2", ImmutableList.of(1L, 2L),
+            "\"d\" > 1.555", ImmutableList.of(2L, 3L)));
+  }
+
+  private static final org.apache.iceberg.Schema DECIMAL_TABLE_SCHEMA =
+      new org.apache.iceberg.Schema(
+          ImmutableList.of(
+              required(1, "id", Types.LongType.get()),
+              required(2, "d", Types.DecimalType.of(9, 2))),
+          ImmutableSet.of(1));
+
+  /** One data file per value, so that each value has its own partition; ids count from 1. */
+  private Table createDecimalTable(TableIdentifier tableId, PartitionSpec spec, String... values)
+      throws IOException {
+    Table table = warehouse.createTable(tableId, DECIMAL_TABLE_SCHEMA, spec);
+    AppendFiles append = table.newFastAppend();
+    long id = 1;
+    for (String value : values) {
+      Record record =
+          createRecord(table.schema(), ImmutableMap.of("id", id, "d", new BigDecimal(value)));
+      PartitionKey partition = new PartitionKey(table.spec(), table.schema());
+      partition.partition(record);
+      append.appendFile(
+          warehouse.writeRecords(
+              testName.getMethodName() + "-" + id + ".parquet",
+              table.schema(),
+              table.spec(),
+              partition,
+              singletonList(record)));
+      id++;
+    }
+    append.commit();
+    table.refresh();
+    return table;
+  }
+
+  /** Reads the "id" column once per filter, in batch or CDC mode, and checks the ids read. */
+  private void readIdsWithFilters(
+      TableIdentifier tableId, Table table, Map<String, List<Long>> expectedIds) {
+    Schema idSchema = icebergSchemaToBeamSchema(table.schema().select("id"));
+    for (Map.Entry<String, List<Long>> filter : expectedIds.entrySet()) {
+      IcebergIO.ReadRows read =
+          IcebergIO.readRows(catalogConfig())
+              .from(tableId)
+              .withFilter(filter.getKey())
+              .keeping(singletonList("id"));
+      if (useIncrementalScan) {
+        read = read.withCdc().toSnapshot(table.currentSnapshot().snapshotId());
+      }
+      List<Row> expected = new ArrayList<>();
+      for (long id : filter.getValue()) {
+        expected.add(Row.withSchema(idSchema).addValue(id).build());
+      }
+      PAssert.that(filter.getKey(), testPipeline.apply(filter.getKey(), read))
+          .containsInAnyOrder(expected);
+    }
 
     testPipeline.run();
   }

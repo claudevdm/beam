@@ -23,12 +23,15 @@ import static org.apache.beam.sdk.util.Preconditions.checkArgumentNotNull;
 import static org.apache.beam.vendor.guava.v32_1_2_jre.com.google.common.base.Preconditions.checkArgument;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
@@ -57,6 +60,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expression.Operation;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.DateTimeUtil;
@@ -179,18 +183,19 @@ public class FilterUtils {
         return Expressions.notNull(getOnlyChildName(call));
       case LT:
         return convertFieldAndLiteral(
-            Expressions::lessThan, Expressions::greaterThan, call, schema);
+            operation, Expressions::lessThan, Expressions::greaterThan, call, schema);
       case LT_EQ:
         return convertFieldAndLiteral(
-            Expressions::lessThanOrEqual, Expressions::greaterThanOrEqual, call, schema);
+            operation, Expressions::lessThanOrEqual, Expressions::greaterThanOrEqual, call, schema);
       case GT:
         return convertFieldAndLiteral(
-            Expressions::greaterThan, Expressions::lessThan, call, schema);
+            operation, Expressions::greaterThan, Expressions::lessThan, call, schema);
       case GT_EQ:
         return convertFieldAndLiteral(
-            Expressions::greaterThanOrEqual, Expressions::lessThanOrEqual, call, schema);
+            operation, Expressions::greaterThanOrEqual, Expressions::lessThanOrEqual, call, schema);
       case EQ:
         return convertFieldAndLiteral(
+            operation,
             (ref, lit) -> {
               if (lit == null) {
                 return Expressions.isNull(ref);
@@ -204,6 +209,7 @@ public class FilterUtils {
             schema);
       case NOT_EQ:
         return convertFieldAndLiteral(
+            operation,
             (ref, lit) -> {
               if (lit == null) {
                 return Expressions.notNull(ref);
@@ -291,24 +297,35 @@ public class FilterUtils {
     String caseInsensitiveName = getFieldName((SqlIdentifier) term);
     Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
     String name = schema.findColumnName(field.fieldId());
-    TypeID type = field.type().typeId();
+    Type type = field.type();
     List<SqlNode> list =
         ((SqlNodeList) value)
             .getList().stream().filter(Objects::nonNull).collect(Collectors.toList());
     checkArgument(list.stream().allMatch(o -> o instanceof SqlLiteral));
     List<Object> values =
         list.stream()
-            .map(o -> convertLiteral((SqlLiteral) o, name, type))
+            .map(o -> convertLiteral((SqlLiteral) o, name, type.typeId()))
             .collect(Collectors.toList());
+    if (type.typeId() == TypeID.DECIMAL) {
+      values = decimalsInColumn(values, (Types.DecimalType) type);
+      if (values.isEmpty()) {
+        // no value of the column is in the list
+        return op == Operation.IN ? Expressions.alwaysFalse() : Expressions.alwaysTrue();
+      }
+    }
     return op == Operation.IN ? Expressions.in(name, values) : Expressions.notIn(name, values);
   }
 
   private static Expression convertFieldAndLiteral(
-      BiFunction<String, Object, Expression> expr, SqlBasicCall call, Schema schema) {
-    return convertFieldAndLiteral(expr, expr, call, schema);
+      Operation operation,
+      BiFunction<String, Object, Expression> expr,
+      SqlBasicCall call,
+      Schema schema) {
+    return convertFieldAndLiteral(operation, expr, expr, call, schema);
   }
 
   private static Expression convertFieldAndLiteral(
+      Operation operation,
       BiFunction<String, Object, Expression> convertLR,
       BiFunction<String, Object, Expression> convertRL,
       SqlBasicCall call,
@@ -319,15 +336,23 @@ public class FilterUtils {
       String caseInsensitiveName = getFieldName((SqlIdentifier) left);
       Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
       String name = schema.findColumnName(field.fieldId());
-      TypeID type = field.type().typeId();
-      Object value = convertLiteral((SqlLiteral) right, name, type);
+      Type type = field.type();
+      Object value = convertLiteral((SqlLiteral) right, name, type.typeId());
+      if (type.typeId() == TypeID.DECIMAL) {
+        return convertDecimalComparison(
+            operation, convertLR, name, (Types.DecimalType) type, (BigDecimal) value);
+      }
       return convertLR.apply(name, value);
     } else if (left instanceof SqlLiteral && right instanceof SqlIdentifier) {
       String caseInsensitiveName = getFieldName((SqlIdentifier) right);
       Types.NestedField field = schema.caseInsensitiveFindField(caseInsensitiveName);
       String name = schema.findColumnName(field.fieldId());
-      TypeID type = field.type().typeId();
-      Object value = convertLiteral((SqlLiteral) left, name, type);
+      Type type = field.type();
+      Object value = convertLiteral((SqlLiteral) left, name, type.typeId());
+      if (type.typeId() == TypeID.DECIMAL) {
+        return convertDecimalComparison(
+            operation.flipLR(), convertRL, name, (Types.DecimalType) type, (BigDecimal) value);
+      }
       return convertRL.apply(name, value);
     } else {
       throw new IllegalArgumentException("Unsupported operands for expression: " + call);
@@ -392,6 +417,108 @@ public class FilterUtils {
         throw new IllegalArgumentException(
             String.format("Unsupported filter type in field '%s': %s", field, type));
     }
+  }
+
+  /**
+   * Where a decimal literal falls among the values of a decimal column. Iceberg expects decimal
+   * literals at the column's scale: IN sets use BigDecimal.equals, bucket and truncate work on the
+   * unscaled value, and CDC serialization rejects other scales. So a literal is brought to the
+   * column's scale, or the predicate is replaced by one that matches the same rows, null rows
+   * included.
+   */
+  private enum DecimalFit {
+    /** Equal to a value of the column. */
+    EXACT,
+    /** Between two neighbouring values of the column. */
+    BETWEEN_VALUES,
+    /** Above or below every value of the column. */
+    OUT_OF_RANGE
+  }
+
+  private static DecimalFit fitToColumn(BigDecimal value, Types.DecimalType type) {
+    BigDecimal largest =
+        new BigDecimal(BigInteger.TEN.pow(type.precision()).subtract(BigInteger.ONE), type.scale());
+    // compareTo compares exponents first, so a literal such as 1E+1000000 is never expanded
+    if (value.abs().compareTo(largest) > 0) {
+      return DecimalFit.OUT_OF_RANGE;
+    }
+    if (value.stripTrailingZeros().scale() <= type.scale()) {
+      return DecimalFit.EXACT;
+    }
+    return DecimalFit.BETWEEN_VALUES;
+  }
+
+  /** {@code operation} has the column on its left. */
+  private static Expression convertDecimalComparison(
+      Operation operation,
+      BiFunction<String, Object, Expression> convert,
+      String name,
+      Types.DecimalType type,
+      BigDecimal value) {
+    DecimalFit fit = fitToColumn(value, type);
+    if (fit == DecimalFit.OUT_OF_RANGE) {
+      return compareOutOfRange(operation, name, value.signum() > 0);
+    }
+    if (fit == DecimalFit.BETWEEN_VALUES) {
+      return compareBetweenValues(operation, convert, name, value, type.scale());
+    }
+    return convert.apply(name, value.setScale(type.scale(), RoundingMode.UNNECESSARY));
+  }
+
+  private static Expression compareBetweenValues(
+      Operation operation,
+      BiFunction<String, Object, Expression> convert,
+      String name,
+      BigDecimal value,
+      int scale) {
+    switch (operation) {
+      case GT:
+      case LT_EQ:
+        return convert.apply(name, value.setScale(scale, RoundingMode.FLOOR));
+      case GT_EQ:
+      case LT:
+        return convert.apply(name, value.setScale(scale, RoundingMode.CEILING));
+      case EQ:
+        return Expressions.alwaysFalse();
+      case NOT_EQ:
+        // notEqual is true on null too
+        return Expressions.alwaysTrue();
+      default:
+        throw new IllegalArgumentException("Unexpected comparison: " + operation);
+    }
+  }
+
+  private static Expression compareOutOfRange(
+      Operation operation, String name, boolean aboveRange) {
+    switch (operation) {
+      case LT:
+      case LT_EQ:
+        // isNull rather than alwaysFalse: lessThan is true on null
+        return aboveRange ? Expressions.alwaysTrue() : Expressions.isNull(name);
+      case GT:
+      case GT_EQ:
+        // notNull rather than alwaysTrue: greaterThan is false on null
+        return aboveRange ? Expressions.alwaysFalse() : Expressions.notNull(name);
+      case EQ:
+        return Expressions.alwaysFalse();
+      case NOT_EQ:
+        // notEqual is true on null too
+        return Expressions.alwaysTrue();
+      default:
+        throw new IllegalArgumentException("Unexpected comparison: " + operation);
+    }
+  }
+
+  /** The literals that equal a value of the column, at the column's scale. */
+  private static List<Object> decimalsInColumn(List<Object> literals, Types.DecimalType type) {
+    List<Object> inColumn = new ArrayList<>();
+    for (Object literal : literals) {
+      BigDecimal value = (BigDecimal) literal;
+      if (fitToColumn(value, type) == DecimalFit.EXACT) {
+        inColumn.add(value.setScale(type.scale(), RoundingMode.UNNECESSARY));
+      }
+    }
+    return inColumn;
   }
 
   private static LocalDateTime getLocalDateTime(String value) {
