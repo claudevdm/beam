@@ -483,6 +483,65 @@ public class IncrementalChangelogSourceTest {
     pipeline.run().waitUntilFinish();
   }
 
+  /**
+   * An update and a delete of rows that hold a null list element, resolved through the CoGroupByKey
+   * (SPLIT_SIZE=1) and locally (the default). The deleted row is outside the overlap of the
+   * snapshot's keys, so it is emitted without resolution.
+   */
+  @Test
+  public void updateAndDeleteOfRowsWithNullListElements() throws Exception {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(
+                required(1, "id", Types.LongType.get()),
+                optional(2, "l", Types.ListType.ofOptional(3, Types.IntegerType.get()))),
+            ImmutableSet.of(1));
+    for (String splitSize :
+        ImmutableList.of("1", String.valueOf(TableProperties.SPLIT_SIZE_DEFAULT))) {
+      TableIdentifier tableId =
+          TableIdentifier.of("default", testName.getMethodName() + "_" + splitSize);
+      Table table =
+          warehouse.createTable(
+              tableId,
+              schema,
+              null,
+              ImmutableMap.of(
+                  TableProperties.FORMAT_VERSION, "2", TableProperties.SPLIT_SIZE, splitSize));
+      org.apache.iceberg.Schema tableSchema = table.schema();
+      DataFile oldFile =
+          commitAppend(
+              table,
+              splitSize + "-old.parquet",
+              ImmutableList.of(
+                  listRecord(tableSchema, 1L, Arrays.asList(1, null)),
+                  listRecord(tableSchema, 2L, Arrays.asList(2, null)),
+                  listRecord(tableSchema, 3L, Arrays.asList(3, null))));
+      commitOverwrite(
+          table,
+          splitSize + "-new.parquet",
+          oldFile,
+          listRecord(tableSchema, 1L, Arrays.asList(10, null)),
+          listRecord(tableSchema, 2L, Arrays.asList(2, null)));
+      IcebergScanConfig scanConfig =
+          baseConfigBuilder(table, tableId)
+              .setFromSnapshotInclusive(table.currentSnapshot().snapshotId())
+              .setToSnapshot(table.currentSnapshot().snapshotId())
+              .build();
+
+      PAssert.that(
+              "split size " + splitSize,
+              pipeline
+                  .apply("Read " + splitSize, new IncrementalChangelogSource(scanConfig))
+                  .apply("Format " + splitSize, ParDo.of(new FormatValueKindAndValues())))
+          .containsInAnyOrder(
+              "UPDATE_BEFORE:[1, [1, null]]",
+              "UPDATE_AFTER:[1, [10, null]]",
+              "DELETE:[3, [3, null]]");
+    }
+
+    pipeline.run().waitUntilFinish();
+  }
+
   /** A merge-on-read delete is filtered on a partition column that 'keep' leaves out. */
   @Test
   public void mergeOnReadDeleteIsFilteredOnColumnLeftOutOfOutput() throws Exception {
@@ -896,6 +955,10 @@ public class IncrementalChangelogSourceTest {
 
   private static Record record(long id, String data) {
     return TestFixtures.createRecord(CDC_SCHEMA, ImmutableMap.of("id", id, "data", data));
+  }
+
+  private static Record listRecord(org.apache.iceberg.Schema schema, long id, List<Integer> list) {
+    return TestFixtures.createRecord(schema, ImmutableMap.of("id", id, "l", list));
   }
 
   private static Record eventRecord(long id, String data, LocalDateTime eventTime) {

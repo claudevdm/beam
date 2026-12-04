@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.io.iceberg.IcebergScanConfig.resolveSchema;
 import static org.apache.beam.sdk.io.iceberg.IcebergUtils.icebergSchemaToBeamSchema;
 import static org.apache.beam.sdk.io.iceberg.TestFixtures.createRecord;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -34,11 +35,14 @@ import static org.junit.Assume.assumeTrue;
 import java.io.File;
 import java.io.IOException;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -46,6 +50,7 @@ import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.beam.sdk.Pipeline;
 import org.apache.beam.sdk.io.iceberg.IcebergIO.ReadRows.StartingStrategy;
+import org.apache.beam.sdk.options.PipelineOptionsFactory;
 import org.apache.beam.sdk.options.StreamingOptions;
 import org.apache.beam.sdk.schemas.Schema;
 import org.apache.beam.sdk.schemas.logicaltypes.Timestamp;
@@ -551,6 +556,152 @@ public class IcebergIOReadTest {
     testPipeline.run();
   }
 
+  /**
+   * Null elements of lists and null values of maps whose elements or values are optional, including
+   * structs and a nested list.
+   */
+  @Test
+  public void testReadsNullListElementsAndMapValues() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    StructType listStruct = StructType.of(optional(10, "x", Types.StringType.get()));
+    StructType mapStruct = StructType.of(optional(16, "x", Types.StringType.get()));
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(
+                required(1, "id", Types.LongType.get()),
+                optional(2, "l", Types.ListType.ofOptional(3, Types.IntegerType.get())),
+                optional(
+                    4,
+                    "ll",
+                    Types.ListType.ofOptional(
+                        5, Types.ListType.ofOptional(6, Types.IntegerType.get()))),
+                optional(
+                    7,
+                    "m",
+                    Types.MapType.ofOptional(
+                        8, 9, Types.StringType.get(), Types.IntegerType.get())),
+                optional(11, "ls", Types.ListType.ofOptional(12, listStruct)),
+                optional(
+                    13, "ms", Types.MapType.ofOptional(14, 15, Types.StringType.get(), mapStruct))),
+            ImmutableSet.of(1));
+    Table table = warehouse.createTable(tableId, schema);
+    // the table assigns its own field ids, so the data is written with the table's schema
+    org.apache.iceberg.Schema tableSchema = table.schema();
+    Record a =
+        org.apache.iceberg.data.GenericRecord.create(
+            tableSchema.findField("ls").type().asListType().elementType().asStructType());
+    a.setField("x", "a");
+    Record b =
+        org.apache.iceberg.data.GenericRecord.create(
+            tableSchema.findField("ms").type().asMapType().valueType().asStructType());
+    b.setField("x", "a");
+    Map<String, @Nullable Object> ints = new HashMap<>();
+    ints.put("a", 1);
+    ints.put("k", null);
+    Map<String, @Nullable Object> structs = new HashMap<>();
+    structs.put("a", b);
+    structs.put("k", null);
+    Record record = org.apache.iceberg.data.GenericRecord.create(tableSchema);
+    record.setField("id", 1L);
+    record.setField("l", Arrays.asList(1, null));
+    record.setField("ll", Arrays.asList(Arrays.asList(1, null), null));
+    record.setField("m", ints);
+    record.setField("ls", Arrays.asList(a, null));
+    record.setField("ms", structs);
+    DataFile file =
+        warehouse.writeRecords(
+            testName.getMethodName() + ".parquet", tableSchema, ImmutableList.of(record));
+    table.newFastAppend().appendFile(file).commit();
+    table.refresh();
+
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig()).from(tableId);
+    if (useIncrementalScan) {
+      read = read.withCdc().toSnapshot(table.currentSnapshot().snapshotId());
+    }
+    PAssert.that(testPipeline.apply(read).apply(ParDo.of(new DescribeRow())))
+        .containsInAnyOrder(
+            "{1, [1, null], [[1, null], null], {a=1, k=null}, [{a}, null], {a={a}, k=null}}");
+
+    testPipeline.run();
+  }
+
+  /**
+   * A read with an updateCompatibilityVersion before 2.79.0 keeps the earlier non-null types for
+   * optional list elements and map values.
+   */
+  @Test
+  public void testOptionalListElementsAndMapValuesUpdateCompat() throws IOException {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(
+                required(1, "id", Types.LongType.get()),
+                optional(2, "l", Types.ListType.ofOptional(3, Types.IntegerType.get())),
+                optional(
+                    4,
+                    "m",
+                    Types.MapType.ofOptional(
+                        5, 6, Types.StringType.get(), Types.IntegerType.get()))),
+            ImmutableSet.of(1));
+    Table table = warehouse.createTable(tableId, schema);
+    org.apache.iceberg.Schema tableSchema = table.schema();
+    Record record = org.apache.iceberg.data.GenericRecord.create(tableSchema);
+    record.setField("id", 1L);
+    record.setField("l", Arrays.asList(1, 2));
+    record.setField("m", ImmutableMap.of("a", 1));
+    DataFile file =
+        warehouse.writeRecords(
+            testName.getMethodName() + ".parquet", tableSchema, ImmutableList.of(record));
+    table.newFastAppend().appendFile(file).commit();
+    table.refresh();
+
+    IcebergIO.ReadRows read = IcebergIO.readRows(catalogConfig()).from(tableId);
+    if (useIncrementalScan) {
+      read = read.withCdc().toSnapshot(table.currentSnapshot().snapshotId());
+    }
+
+    Schema nullableElements =
+        Schema.builder()
+            .addInt64Field("id")
+            .addNullableField(
+                "l", Schema.FieldType.array(Schema.FieldType.INT32.withNullable(true)))
+            .addNullableField(
+                "m",
+                Schema.FieldType.map(
+                    Schema.FieldType.STRING, Schema.FieldType.INT32.withNullable(true)))
+            .build();
+    PCollection<Row> output = testPipeline.apply(read);
+    assertEquals(nullableElements, output.getSchema());
+    PAssert.that(output)
+        .containsInAnyOrder(
+            Row.withSchema(nullableElements)
+                .addValues(1L, Arrays.asList(1, 2), ImmutableMap.of("a", 1))
+                .build());
+    testPipeline.run().waitUntilFinish();
+
+    Schema nonNullElements =
+        Schema.builder()
+            .addInt64Field("id")
+            .addNullableField("l", Schema.FieldType.array(Schema.FieldType.INT32))
+            .addNullableField(
+                "m", Schema.FieldType.map(Schema.FieldType.STRING, Schema.FieldType.INT32))
+            .build();
+    Pipeline earlier =
+        Pipeline.create(
+            PipelineOptionsFactory.fromArgs("--updateCompatibilityVersion=2.78.0")
+                .as(StreamingOptions.class));
+    PCollection<Row> earlierOutput = earlier.apply(read);
+    assertEquals(nonNullElements, earlierOutput.getSchema());
+    PAssert.that(earlierOutput)
+        .containsInAnyOrder(
+            Row.withSchema(nonNullElements)
+                .addValues(1L, Arrays.asList(1, 2), ImmutableMap.of("a", 1))
+                .build());
+    earlier.run().waitUntilFinish();
+  }
+
   @Test
   public void testReadSchemaWithRandomlyOrderedIds() throws IOException {
     TableIdentifier tableId = TableIdentifier.of("default", testName.getMethodName());
@@ -996,5 +1147,38 @@ public class IcebergIOReadTest {
         .setCatalogName("name")
         .setCatalogProperties(catalogProps)
         .build();
+  }
+
+  /** Values only, so that the expected text does not depend on the nullability in the schema. */
+  private static String describe(@Nullable Object value) {
+    if (value == null) {
+      return "null";
+    } else if (value instanceof Row) {
+      List<String> parts = new ArrayList<>();
+      for (Object field : ((Row) value).getValues()) {
+        parts.add(describe(field));
+      }
+      return "{" + String.join(", ", parts) + "}";
+    } else if (value instanceof Map) {
+      Map<String, String> sorted = new TreeMap<>();
+      for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+        sorted.put(describe(entry.getKey()), describe(entry.getValue()));
+      }
+      return sorted.toString();
+    } else if (value instanceof Iterable) {
+      List<String> parts = new ArrayList<>();
+      for (Object element : (Iterable<?>) value) {
+        parts.add(describe(element));
+      }
+      return "[" + String.join(", ", parts) + "]";
+    }
+    return value.toString();
+  }
+
+  private static class DescribeRow extends DoFn<Row, String> {
+    @ProcessElement
+    public void process(@Element Row row, OutputReceiver<String> out) {
+      out.output(describe(row));
+    }
   }
 }

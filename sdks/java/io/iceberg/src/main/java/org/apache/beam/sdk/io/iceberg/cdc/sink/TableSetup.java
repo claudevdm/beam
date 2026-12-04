@@ -440,7 +440,8 @@ final class TableSetup implements Serializable {
   /**
    * Column-by-column type and nullability check behind the name check: rows are encoded against the
    * table-derived schema, so a mismatched type would only fail later as an opaque coder error. A
-   * non-null input column on an optional table column is fine; the reverse is not.
+   * non-null input column on an optional table column is fine; the reverse is not. The same holds
+   * for list elements, map values and struct fields, which are matched by position.
    */
   private static void requireMatchingColumnTypes(
       String destString, Schema canonical, Schema dataSchema) {
@@ -448,7 +449,7 @@ final class TableSetup implements Serializable {
       String name = canonical.getField(i).getName();
       Schema.FieldType tableType = canonical.getField(i).getType();
       Schema.FieldType inputType = dataSchema.getField(i).getType();
-      if (!tableType.withNullable(false).equals(inputType.withNullable(false))) {
+      if (!fitsTableType(inputType.withNullable(false), tableType.withNullable(false))) {
         throw new TableConfigException(
             "CDC data schema mismatch for table '"
                 + destString
@@ -470,6 +471,60 @@ final class TableSetup implements Serializable {
                 + "with the table.");
       }
     }
+  }
+
+  /**
+   * Whether input values of {@code inputType} can be written as {@code tableType}: the same types
+   * at every nesting level, and nullable only where the table is.
+   */
+  private static boolean fitsTableType(Schema.FieldType inputType, Schema.FieldType tableType) {
+    if (inputType.getNullable() && !tableType.getNullable()) {
+      return false;
+    }
+    if (inputType.getTypeName() != tableType.getTypeName()) {
+      return false;
+    }
+    switch (tableType.getTypeName()) {
+      case ARRAY:
+      case ITERABLE:
+        return fitsTableType(
+            checkStateNotNull(inputType.getCollectionElementType()),
+            checkStateNotNull(tableType.getCollectionElementType()));
+      case MAP:
+        boolean keyFits =
+            fitsTableType(
+                checkStateNotNull(inputType.getMapKeyType()),
+                checkStateNotNull(tableType.getMapKeyType()));
+        boolean valueFits =
+            fitsTableType(
+                checkStateNotNull(inputType.getMapValueType()),
+                checkStateNotNull(tableType.getMapValueType()));
+        return keyFits && valueFits;
+      case ROW:
+        return fieldsFitTable(
+            checkStateNotNull(inputType.getRowSchema()),
+            checkStateNotNull(tableType.getRowSchema()));
+      default:
+        return inputType.withNullable(false).equals(tableType.withNullable(false));
+    }
+  }
+
+  /** Struct fields are matched by position and name, like the top-level columns. */
+  private static boolean fieldsFitTable(Schema inputSchema, Schema tableSchema) {
+    if (inputSchema.getFieldCount() != tableSchema.getFieldCount()) {
+      return false;
+    }
+    for (int i = 0; i < tableSchema.getFieldCount(); i++) {
+      Schema.Field inputField = inputSchema.getField(i);
+      Schema.Field tableField = tableSchema.getField(i);
+      if (!inputField.getName().equals(tableField.getName())) {
+        return false;
+      }
+      if (!fitsTableType(inputField.getType(), tableField.getType())) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /** The mismatch message: unexpected/missing columns, or the order difference. */

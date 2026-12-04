@@ -186,16 +186,37 @@ public class IcebergUtils {
         return Schema.FieldType.row(
             icebergStructTypeToBeamSchema(type.asStructType(), updateCompatibilityVersion));
       case LIST:
+        Types.ListType listType = type.asListType();
+        Schema.FieldType elementType =
+            icebergTypeToBeamFieldType(listType.elementType(), updateCompatibilityVersion);
         return Schema.FieldType.array(
-            icebergTypeToBeamFieldType(
-                type.asListType().elementType(), updateCompatibilityVersion));
+            elementType.withNullable(
+                nullableIfOptional(listType.isElementOptional(), updateCompatibilityVersion)));
       case MAP:
+        Types.MapType mapType = type.asMapType();
+        Schema.FieldType valueType =
+            icebergTypeToBeamFieldType(mapType.valueType(), updateCompatibilityVersion);
         return Schema.FieldType.map(
-            icebergTypeToBeamFieldType(type.asMapType().keyType(), updateCompatibilityVersion),
-            icebergTypeToBeamFieldType(type.asMapType().valueType(), updateCompatibilityVersion));
+            icebergTypeToBeamFieldType(mapType.keyType(), updateCompatibilityVersion),
+            valueType.withNullable(
+                nullableIfOptional(mapType.isValueOptional(), updateCompatibilityVersion)));
       default:
         throw new RuntimeException("Unrecognized Iceberg Type: " + type.typeId());
     }
+  }
+
+  /**
+   * Whether an optional list element or map value maps to a nullable Beam type. Before 2.79.0 it
+   * did not, and a pipeline updated from an earlier version keeps that encoding.
+   */
+  private static boolean nullableIfOptional(
+      boolean optional, @Nullable String updateCompatibilityVersion) {
+    if (!optional) {
+      return false;
+    }
+    return updateCompatibilityVersion == null
+        || updateCompatibilityVersion.isEmpty()
+        || TransformUpgrader.compareVersions(updateCompatibilityVersion, "2.79.0") >= 0;
   }
 
   private static Schema.Field icebergFieldToBeamField(
@@ -482,7 +503,7 @@ public class IcebergUtils {
         break;
       case LIST:
       case MAP:
-        Optional.ofNullable(toIcebergValue(field.type(), value.getValue(name)))
+        Optional.ofNullable(toIcebergValue(name, field.type(), value.getValue(name)))
             .ifPresent(v -> rec.setField(name, v));
         break;
       default:
@@ -498,9 +519,9 @@ public class IcebergUtils {
   }
 
   /** Converts a Beam value to the form Iceberg expects, recursing through lists and maps. */
-  private static @Nullable Object toIcebergValue(Type type, @Nullable Object beamValue) {
+  private static @Nullable Object toIcebergValue(
+      String fieldName, Type type, @Nullable Object beamValue) {
     if (beamValue == null) {
-      checkState(!type.isStructType(), "Null struct elements are not supported.");
       return null;
     }
     switch (type.typeId()) {
@@ -514,25 +535,36 @@ public class IcebergUtils {
       case STRUCT:
         return beamRowToIcebergRecord(type.asStructType().asSchema(), (Row) beamValue);
       case LIST:
-        Type elementType = type.asListType().elementType();
+        Types.ListType listType = type.asListType();
+        Type elementType = listType.elementType();
+        Iterable<?> beamList = (Iterable<?>) beamValue;
+        checkArgument(
+            listType.isElementOptional() || !Iterables.contains(beamList, null),
+            "Received a null list element in field '%s'; the table requires its list elements.",
+            fieldName);
         if (!needsConversion(elementType)) {
           return beamValue;
         }
         List<@Nullable Object> icebergList = new ArrayList<>();
-        for (Object element : (Iterable<?>) beamValue) {
-          icebergList.add(toIcebergValue(elementType, element));
+        for (Object element : beamList) {
+          icebergList.add(toIcebergValue(fieldName, elementType, element));
         }
         return icebergList;
       case MAP:
         Types.MapType mapType = type.asMapType();
+        Map<?, ?> beamMap = (Map<?, ?>) beamValue;
+        checkArgument(
+            mapType.isValueOptional() || !Iterables.contains(beamMap.values(), null),
+            "Received a null map value in field '%s'; the table requires its map values.",
+            fieldName);
         if (!needsConversion(mapType.keyType()) && !needsConversion(mapType.valueType())) {
           return beamValue;
         }
         Map<Object, @Nullable Object> icebergMap = new HashMap<>();
-        for (Map.Entry<?, ?> entry : ((Map<?, ?>) beamValue).entrySet()) {
+        for (Map.Entry<?, ?> entry : beamMap.entrySet()) {
           icebergMap.put(
-              checkStateNotNull(toIcebergValue(mapType.keyType(), entry.getKey())),
-              toIcebergValue(mapType.valueType(), entry.getValue()));
+              checkStateNotNull(toIcebergValue(fieldName, mapType.keyType(), entry.getKey())),
+              toIcebergValue(fieldName, mapType.valueType(), entry.getValue()));
         }
         return icebergMap;
       default:
@@ -674,16 +706,18 @@ public class IcebergUtils {
     values.add(toBeamValue(field.getName(), field.getType(), icebergValue));
   }
 
+  // A read with an updateCompatibilityVersion below 2.79.0 maps optional elements and values to
+  // non-null Beam types, so it refuses their nulls.
+  private static final String NULL_ELEMENT_MESSAGE =
+      "Received null value for %s in field '%s'. Reading null list elements and map values needs "
+          + "updateCompatibilityVersion 2.79.0 or later (or unset), and a table that declares them "
+          + "optional.";
+
   /** Converts an Iceberg value to the form Beam expects, recursing through lists and maps. */
   private static @Nullable Object toBeamValue(
       String fieldName, Schema.FieldType type, @Nullable Object icebergValue) {
     if (icebergValue == null) {
-      checkState(
-          !type.getTypeName().isCompositeType(),
-          "Null struct elements are not supported in field '%s'.",
-          fieldName);
-      checkArgument(
-          type.getNullable(), "Received null value for %s in field '%s'.", type, fieldName);
+      checkArgument(type.getNullable(), NULL_ELEMENT_MESSAGE, type, fieldName);
       return null;
     }
     switch (type.getTypeName()) {
@@ -708,7 +742,7 @@ public class IcebergUtils {
         if (!needsConversion(elementType)) {
           checkArgument(
               elementType.getNullable() || !Iterables.contains((Iterable<?>) icebergValue, null),
-              "Received null value for %s in field '%s'.",
+              NULL_ELEMENT_MESSAGE,
               elementType,
               fieldName);
           return icebergValue;
@@ -730,7 +764,7 @@ public class IcebergUtils {
           checkArgument(
               valueType.getNullable()
                   || !Iterables.contains(((Map<?, ?>) icebergValue).values(), null),
-              "Received null value for %s in field '%s'.",
+              NULL_ELEMENT_MESSAGE,
               valueType,
               fieldName);
           return icebergValue;

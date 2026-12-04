@@ -784,6 +784,90 @@ public class TableSetupTest {
         dest.cdcDataSchema(), equalTo(IcebergUtils.icebergSchemaToBeamSchema(ICEBERG_SCHEMA)));
   }
 
+  /** Spark's default: a non-null input list element on an optional table element. */
+  @Test
+  public void acceptsNonNullInputListElementsForOptionalTableElements() {
+    assertResolvesWithTagsColumn(
+        "list_elements",
+        Types.ListType.ofOptional(3, Types.StringType.get()),
+        Schema.FieldType.array(Schema.FieldType.STRING));
+  }
+
+  @Test
+  public void acceptsNonNullInputMapValuesForOptionalTableValues() {
+    assertResolvesWithTagsColumn(
+        "map_values",
+        Types.MapType.ofOptional(3, 4, Types.StringType.get(), Types.IntegerType.get()),
+        Schema.FieldType.map(Schema.FieldType.STRING, Schema.FieldType.INT32));
+  }
+
+  /** A non-null struct in a list, with a non-null field, on optional ones in the table. */
+  @Test
+  public void acceptsNonNullInputStructInListForOptionalTableStruct() {
+    Types.StructType tableStruct =
+        Types.StructType.of(Types.NestedField.optional(4, "x", Types.StringType.get()));
+    Schema inputStruct = Schema.builder().addStringField("x").build();
+    assertResolvesWithTagsColumn(
+        "struct_in_list",
+        Types.ListType.ofOptional(3, tableStruct),
+        Schema.FieldType.array(Schema.FieldType.row(inputStruct)));
+  }
+
+  /** A nullable input element or nested field on a required table one is still rejected. */
+  @Test
+  public void rejectsNullableInputElementsForRequiredTableElements() {
+    TableSetup.TableConfigException listError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                resolveWithTagsColumn(
+                    "nullable_elements",
+                    Types.ListType.ofRequired(3, Types.StringType.get()),
+                    Schema.FieldType.array(Schema.FieldType.STRING.withNullable(true))));
+    assertThat(listError.getMessage(), containsString("'tags'"));
+    assertThat(listError.getMessage(), containsString("ARRAY<STRING NOT NULL> in the table"));
+
+    Types.StructType tableStruct =
+        Types.StructType.of(Types.NestedField.required(4, "x", Types.StringType.get()));
+    Schema inputStruct = Schema.builder().addNullableField("x", Schema.FieldType.STRING).build();
+    TableSetup.TableConfigException fieldError =
+        assertThrows(
+            TableSetup.TableConfigException.class,
+            () ->
+                resolveWithTagsColumn(
+                    "nullable_nested_field",
+                    Types.ListType.ofOptional(3, tableStruct),
+                    Schema.FieldType.array(Schema.FieldType.row(inputStruct))));
+    assertThat(fieldError.getMessage(), containsString("'tags'"));
+  }
+
+  /** Resolves a table of {@code id} and an optional {@code tags} column against the input type. */
+  private TableSetup.Dest resolveWithTagsColumn(
+      String prefix, Type tableType, Schema.FieldType inputType) {
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            Types.NestedField.required(1, "id", Types.IntegerType.get()),
+            Types.NestedField.optional(2, "tags", tableType));
+    TableIdentifier id = uniqueId(prefix);
+    CdcSinkTestUtils.createTable(
+        catalog, id, schema, ImmutableSet.of(1), 2, PartitionSpec.unpartitioned());
+    Schema input = Schema.builder().addInt32Field("id").addNullableField("tags", inputType).build();
+    TableSetup setup = tableSetup(cfg().build(), new TestDestinations(input, null, null));
+    return setup.get(id.toString(), input);
+  }
+
+  private void assertResolvesWithTagsColumn(
+      String prefix, Type tableType, Schema.FieldType inputType) {
+    TableSetup.Dest dest = resolveWithTagsColumn(prefix, tableType, inputType);
+
+    Schema.FieldType tableBeamType =
+        IcebergUtils.icebergSchemaToBeamSchema(
+                new org.apache.iceberg.Schema(Types.NestedField.optional(2, "tags", tableType)))
+            .getField("tags")
+            .getType();
+    assertThat(dest.cdcDataSchema().getField("tags").getType(), equalTo(tableBeamType));
+  }
+
   /**
    * A column type with no Beam conversion fails destination resolution rather than silently writing
    * null in every record. Pins the natural failure; the sink has no dedicated check.

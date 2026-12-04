@@ -24,9 +24,11 @@ import static org.apache.beam.sdk.io.iceberg.IcebergUtils.tableIdentifierToStrin
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.equalTo;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
@@ -543,6 +545,58 @@ public class IcebergUtilsTest {
           IcebergUtils.beamRowToIcebergRecord(RECORD_MAP_ICEBERG_SCHEMA, ROW_MAP_OF_ROWS);
       assertEquals(RECORD_MAP_OF_RECORDS, actual);
     }
+
+    @Test
+    public void testNullStructElementsIntoOptionalListsAndMaps() {
+      Types.StructType struct = Types.StructType.of(required(3, "x", Types.StringType.get()));
+      Schema.FieldType beamStruct =
+          Schema.FieldType.row(Schema.builder().addStringField("x").build()).withNullable(true);
+
+      checkRowValueToRecordValue(
+          Schema.FieldType.array(beamStruct),
+          Types.ListType.ofOptional(1, struct),
+          Collections.singletonList(null));
+      checkRowValueToRecordValue(
+          Schema.FieldType.map(Schema.FieldType.STRING, beamStruct),
+          Types.MapType.ofOptional(1, 2, Types.StringType.get(), struct),
+          Collections.singletonMap("a", null));
+    }
+
+    @Test
+    public void testNullElementsIntoRequiredListsAndMapsAreRefused() {
+      Schema.FieldType nullableInt = Schema.FieldType.INT32.withNullable(true);
+      Schema beamSchema =
+          Schema.builder()
+              .addArrayField("l", nullableInt)
+              .addMapField("m", Schema.FieldType.STRING, nullableInt)
+              .build();
+      org.apache.iceberg.Schema icebergSchema =
+          new org.apache.iceberg.Schema(
+              required(1, "l", Types.ListType.ofRequired(3, Types.IntegerType.get())),
+              required(
+                  2,
+                  "m",
+                  Types.MapType.ofRequired(4, 5, Types.StringType.get(), Types.IntegerType.get())));
+      Row nullElement =
+          Row.withSchema(beamSchema)
+              .addValues(Arrays.asList(1, null), ImmutableMap.of("a", 1))
+              .build();
+      Row nullValue =
+          Row.withSchema(beamSchema)
+              .addValues(Arrays.asList(1), Collections.singletonMap("a", null))
+              .build();
+
+      IllegalArgumentException listError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> IcebergUtils.beamRowToIcebergRecord(icebergSchema, nullElement));
+      assertThat(listError.getMessage(), containsString("null list element in field 'l'"));
+      IllegalArgumentException mapError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> IcebergUtils.beamRowToIcebergRecord(icebergSchema, nullValue));
+      assertThat(mapError.getMessage(), containsString("null map value in field 'm'"));
+    }
   }
 
   @RunWith(JUnit4.class)
@@ -795,23 +849,54 @@ public class IcebergUtilsTest {
       Record mapRecord =
           GenericRecord.create(RECORD_MAP_ICEBERG_SCHEMA)
               .copy("map", Collections.singletonMap("key", null));
+      // refused because the Beam element and value types here are not nullable
       assertThrows(
-          IllegalStateException.class,
+          IllegalArgumentException.class,
           () -> IcebergUtils.icebergRecordToBeamRow(ROW_LIST_BEAM_SCHEMA, listRecord));
       assertThrows(
-          IllegalStateException.class,
+          IllegalArgumentException.class,
           () -> IcebergUtils.icebergRecordToBeamRow(ROW_MAP_BEAM_SCHEMA, mapRecord));
 
+      // refused because the Iceberg elements and values here are required
       Row listRow =
           Row.withSchema(ROW_LIST_BEAM_SCHEMA).attachValues(Collections.singletonList(null), true);
       Row mapRow =
           Row.withSchema(ROW_MAP_BEAM_SCHEMA).attachValues(Collections.singletonMap("key", null));
-      assertThrows(
-          IllegalStateException.class,
-          () -> IcebergUtils.beamRowToIcebergRecord(RECORD_LIST_ICEBERG_SCHEMA, listRow));
-      assertThrows(
-          IllegalStateException.class,
-          () -> IcebergUtils.beamRowToIcebergRecord(RECORD_MAP_ICEBERG_SCHEMA, mapRow));
+      IllegalArgumentException listError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> IcebergUtils.beamRowToIcebergRecord(RECORD_LIST_ICEBERG_SCHEMA, listRow));
+      assertThat(listError.getMessage(), containsString("'list'"));
+      IllegalArgumentException mapError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> IcebergUtils.beamRowToIcebergRecord(RECORD_MAP_ICEBERG_SCHEMA, mapRow));
+      assertThat(mapError.getMessage(), containsString("'map'"));
+    }
+
+    @Test
+    public void testNullElementUnderEarlierUpdateCompatibilityVersion() {
+      Types.StructType struct = Types.StructType.of(optional(6, "x", Types.StringType.get()));
+      org.apache.iceberg.Schema schema =
+          new org.apache.iceberg.Schema(
+              optional(1, "l", Types.ListType.ofOptional(2, Types.IntegerType.get())),
+              optional(3, "ms", Types.MapType.ofOptional(4, 5, Types.StringType.get(), struct)));
+      // the mapping before 2.79.0: non-null elements and values
+      Schema beamSchema = IcebergUtils.icebergSchemaToBeamSchema(schema, "2.78.0");
+      Record nullElement = GenericRecord.create(schema).copy("l", Arrays.asList(1, null));
+      Record nullValue =
+          GenericRecord.create(schema).copy("ms", Collections.singletonMap("k", null));
+
+      IllegalArgumentException listError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> IcebergUtils.icebergRecordToBeamRow(beamSchema, nullElement));
+      assertThat(listError.getMessage(), containsString("updateCompatibilityVersion 2.79.0"));
+      IllegalArgumentException mapError =
+          assertThrows(
+              IllegalArgumentException.class,
+              () -> IcebergUtils.icebergRecordToBeamRow(beamSchema, nullValue));
+      assertThat(mapError.getMessage(), containsString("updateCompatibilityVersion 2.79.0"));
     }
 
     @Test
@@ -1060,6 +1145,34 @@ public class IcebergUtilsTest {
       } else {
         assertEquals(expected, actual);
       }
+    }
+
+    @Test
+    public void testOptionalListElementsAndMapValuesAreNullable() {
+      org.apache.iceberg.Schema schema =
+          new org.apache.iceberg.Schema(
+              optional(1, "l", Types.ListType.ofOptional(2, Types.IntegerType.get())),
+              optional(
+                  3,
+                  "m",
+                  Types.MapType.ofOptional(4, 5, Types.StringType.get(), Types.IntegerType.get())),
+              optional(6, "rl", Types.ListType.ofRequired(7, Types.IntegerType.get())),
+              optional(
+                  8,
+                  "rm",
+                  Types.MapType.ofRequired(
+                      9, 10, Types.StringType.get(), Types.IntegerType.get())));
+
+      Schema beamSchema = IcebergUtils.icebergSchemaToBeamSchema(schema);
+      assertTrue(beamSchema.getField("l").getType().getCollectionElementType().getNullable());
+      assertTrue(beamSchema.getField("m").getType().getMapValueType().getNullable());
+      assertFalse(beamSchema.getField("rl").getType().getCollectionElementType().getNullable());
+      assertFalse(beamSchema.getField("rm").getType().getMapValueType().getNullable());
+
+      // a pipeline updated from an earlier Beam version keeps the encoding it had
+      Schema earlier = IcebergUtils.icebergSchemaToBeamSchema(schema, "2.78.0");
+      assertFalse(earlier.getField("l").getType().getCollectionElementType().getNullable());
+      assertFalse(earlier.getField("m").getType().getMapValueType().getNullable());
     }
 
     @Test
