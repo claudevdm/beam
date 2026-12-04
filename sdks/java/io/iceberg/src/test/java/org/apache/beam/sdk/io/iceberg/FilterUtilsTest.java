@@ -31,6 +31,7 @@ import static org.apache.iceberg.expressions.Expressions.notEqual;
 import static org.apache.iceberg.expressions.Expressions.notIn;
 import static org.apache.iceberg.expressions.Expressions.notNull;
 import static org.apache.iceberg.expressions.Expressions.or;
+import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.apache.iceberg.util.DateTimeUtil.daysFromDate;
 import static org.apache.iceberg.util.DateTimeUtil.microsFromTime;
@@ -64,6 +65,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.expressions.And;
+import org.apache.iceberg.expressions.Binder;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expression.Operation;
 import org.apache.iceberg.expressions.Or;
@@ -97,73 +99,83 @@ public class FilterUtilsTest {
   @Test
   public void testLessThan() {
     // integer
-    TestCase.expecting(lessThan("field_1", 30))
+    TestCase.expecting(notNullAnd(lessThan("field_1", 30)))
         .fromFilter("\"field_1\" < 30")
         .withFieldType(Types.IntegerType.get())
         .validate();
 
     // float
-    TestCase.expecting(lessThan("field_1", 30.58f))
+    TestCase.expecting(notNullAnd(lessThan("field_1", 30.58f)))
         .fromFilter("\"field_1\" < 30.58")
         .withFieldType(Types.FloatType.get())
         .validate();
 
     // string
-    TestCase.expecting(lessThan("field_1", "xyz"))
+    TestCase.expecting(notNullAnd(lessThan("field_1", "xyz")))
         .fromFilter("\"field_1\" < 'xyz'")
         .withFieldType(Types.StringType.get())
         .validate();
 
     // date string
-    TestCase.expecting(lessThan("field_1", daysFromDate(LocalDate.parse("2025-05-03"))))
+    TestCase.expecting(notNullAnd(lessThan("field_1", daysFromDate(LocalDate.parse("2025-05-03")))))
         .fromFilter("\"field_1\" < '2025-05-03'")
         .withFieldType(Types.DateType.get())
         .validate();
 
     // date
-    TestCase.expecting(lessThan("field_1", daysFromDate(LocalDate.parse("2025-05-03"))))
+    TestCase.expecting(notNullAnd(lessThan("field_1", daysFromDate(LocalDate.parse("2025-05-03")))))
         .fromFilter("\"field_1\" < DATE '2025-05-03'")
         .withFieldType(Types.DateType.get())
         .validate();
 
     // time string
-    TestCase.expecting(lessThan("field_1", microsFromTime(LocalTime.parse("10:30:05.123"))))
+    TestCase.expecting(
+            notNullAnd(lessThan("field_1", microsFromTime(LocalTime.parse("10:30:05.123")))))
         .fromFilter("\"field_1\" < '10:30:05.123'")
         .withFieldType(Types.TimeType.get())
         .validate();
 
     // time
-    TestCase.expecting(lessThan("field_1", microsFromTime(LocalTime.parse("10:30:05.123"))))
+    TestCase.expecting(
+            notNullAnd(lessThan("field_1", microsFromTime(LocalTime.parse("10:30:05.123")))))
         .fromFilter("\"field_1\" < TIME '10:30:05.123'")
         .withFieldType(Types.TimeType.get())
         .validate();
 
     // datetime - timestamp string
     TestCase.expecting(
-            lessThan(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123"))))
+            notNullAnd(
+                lessThan(
+                    "field_1",
+                    microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")))))
         .fromFilter("\"field_1\" < '2025-05-03T10:30:05.123'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - timestamp
     TestCase.expecting(
-            lessThan(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123"))))
+            notNullAnd(
+                lessThan(
+                    "field_1",
+                    microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")))))
         .fromFilter("\"field_1\" < TIMESTAMP '2025-05-03 10:30:05.123'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - date string
     TestCase.expecting(
-            lessThan("field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00"))))
+            notNullAnd(
+                lessThan(
+                    "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00")))))
         .fromFilter("\"field_1\" < '2025-05-03'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - date
     TestCase.expecting(
-            lessThan("field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00"))))
+            notNullAnd(
+                lessThan(
+                    "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00")))))
         .fromFilter("\"field_1\" < DATE '2025-05-03'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
@@ -172,7 +184,7 @@ public class FilterUtilsTest {
   @Test
   public void testNestedField() {
     // nested integer
-    TestCase.expecting(lessThan("nested.field", 30))
+    TestCase.expecting(notNullAnd(lessThan("nested.field", 30)))
         .fromFilter("\"nested\".\"field\" < 30")
         .withSchema(
             new Schema(
@@ -187,75 +199,85 @@ public class FilterUtilsTest {
   @Test
   public void testLessThanOrEqual() {
     // integer
-    TestCase.expecting(lessThanOrEqual("field_1", 30))
+    TestCase.expecting(notNullAnd(lessThanOrEqual("field_1", 30)))
         .fromFilter("\"field_1\" <= 30")
         .withFieldType(Types.IntegerType.get())
         .validate();
 
     // float
-    TestCase.expecting(lessThanOrEqual("field_1", 30.58f))
+    TestCase.expecting(notNullAnd(lessThanOrEqual("field_1", 30.58f)))
         .fromFilter("\"field_1\" <= 30.58")
         .withFieldType(Types.FloatType.get())
         .validate();
 
     // string
-    TestCase.expecting(lessThanOrEqual("field_1", "xyz"))
+    TestCase.expecting(notNullAnd(lessThanOrEqual("field_1", "xyz")))
         .fromFilter("\"field_1\" <= 'xyz'")
         .withFieldType(Types.StringType.get())
         .validate();
 
     // date string
-    TestCase.expecting(lessThanOrEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03"))))
+    TestCase.expecting(
+            notNullAnd(lessThanOrEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03")))))
         .fromFilter("\"field_1\" <= '2025-05-03'")
         .withFieldType(Types.DateType.get())
         .validate();
 
     // date
-    TestCase.expecting(lessThanOrEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03"))))
+    TestCase.expecting(
+            notNullAnd(lessThanOrEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03")))))
         .fromFilter("\"field_1\" <= DATE '2025-05-03'")
         .withFieldType(Types.DateType.get())
         .validate();
 
     // time string
-    TestCase.expecting(lessThanOrEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123"))))
+    TestCase.expecting(
+            notNullAnd(lessThanOrEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123")))))
         .fromFilter("\"field_1\" <= '10:30:05.123'")
         .withFieldType(Types.TimeType.get())
         .validate();
 
     // time
-    TestCase.expecting(lessThanOrEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123"))))
+    TestCase.expecting(
+            notNullAnd(lessThanOrEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123")))))
         .fromFilter("\"field_1\" <= TIME '10:30:05.123'")
         .withFieldType(Types.TimeType.get())
         .validate();
 
     // datetime - timestamp string
     TestCase.expecting(
-            lessThanOrEqual(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123"))))
+            notNullAnd(
+                lessThanOrEqual(
+                    "field_1",
+                    microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")))))
         .fromFilter("\"field_1\" <= '2025-05-03T10:30:05.123'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - timestamp
     TestCase.expecting(
-            lessThanOrEqual(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123"))))
+            notNullAnd(
+                lessThanOrEqual(
+                    "field_1",
+                    microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")))))
         .fromFilter("\"field_1\" <= TIMESTAMP '2025-05-03 10:30:05.123'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - date string
     TestCase.expecting(
-            lessThanOrEqual(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00"))))
+            notNullAnd(
+                lessThanOrEqual(
+                    "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00")))))
         .fromFilter("\"field_1\" <= '2025-05-03'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - date
     TestCase.expecting(
-            lessThanOrEqual(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00"))))
+            notNullAnd(
+                lessThanOrEqual(
+                    "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00")))))
         .fromFilter("\"field_1\" <= DATE '2025-05-03'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
@@ -491,73 +513,83 @@ public class FilterUtilsTest {
   @Test
   public void testNotEquals() {
     // integer
-    TestCase.expecting(notEqual("field_1", 30))
+    TestCase.expecting(notNullAnd(notEqual("field_1", 30)))
         .fromFilter("\"field_1\" <> 30")
         .withFieldType(Types.IntegerType.get())
         .validate();
 
     // float
-    TestCase.expecting(notEqual("field_1", 30.58f))
+    TestCase.expecting(notNullAnd(notEqual("field_1", 30.58f)))
         .fromFilter("\"field_1\" <> 30.58")
         .withFieldType(Types.FloatType.get())
         .validate();
 
     // string
-    TestCase.expecting(notEqual("field_1", "xyz"))
+    TestCase.expecting(notNullAnd(notEqual("field_1", "xyz")))
         .fromFilter("\"field_1\" <> 'xyz'")
         .withFieldType(Types.StringType.get())
         .validate();
 
     // date string
-    TestCase.expecting(notEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03"))))
+    TestCase.expecting(notNullAnd(notEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03")))))
         .fromFilter("\"field_1\" <> '2025-05-03'")
         .withFieldType(Types.DateType.get())
         .validate();
 
     // date
-    TestCase.expecting(notEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03"))))
+    TestCase.expecting(notNullAnd(notEqual("field_1", daysFromDate(LocalDate.parse("2025-05-03")))))
         .fromFilter("\"field_1\" <> DATE '2025-05-03'")
         .withFieldType(Types.DateType.get())
         .validate();
 
     // time string
-    TestCase.expecting(notEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123"))))
+    TestCase.expecting(
+            notNullAnd(notEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123")))))
         .fromFilter("\"field_1\" <> '10:30:05.123'")
         .withFieldType(Types.TimeType.get())
         .validate();
 
     // time
-    TestCase.expecting(notEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123"))))
+    TestCase.expecting(
+            notNullAnd(notEqual("field_1", microsFromTime(LocalTime.parse("10:30:05.123")))))
         .fromFilter("\"field_1\" <> TIME '10:30:05.123'")
         .withFieldType(Types.TimeType.get())
         .validate();
 
     // datetime - timestamp string
     TestCase.expecting(
-            notEqual(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123"))))
+            notNullAnd(
+                notEqual(
+                    "field_1",
+                    microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")))))
         .fromFilter("\"field_1\" <> '2025-05-03T10:30:05.123'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - timestamp
     TestCase.expecting(
-            notEqual(
-                "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123"))))
+            notNullAnd(
+                notEqual(
+                    "field_1",
+                    microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")))))
         .fromFilter("\"field_1\" <> TIMESTAMP '2025-05-03 10:30:05.123'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - date string
     TestCase.expecting(
-            notEqual("field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00"))))
+            notNullAnd(
+                notEqual(
+                    "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00")))))
         .fromFilter("\"field_1\" <> '2025-05-03'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
 
     // datetime - date
     TestCase.expecting(
-            notEqual("field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00"))))
+            notNullAnd(
+                notEqual(
+                    "field_1", microsFromTimestamp(LocalDateTime.parse("2025-05-03T00:00:00")))))
         .fromFilter("\"field_1\" <> DATE '2025-05-03'")
         .withFieldType(Types.TimestampType.withoutZone())
         .validate();
@@ -581,16 +613,83 @@ public class FilterUtilsTest {
   @Test
   public void testNotIn() {
     // string
-    TestCase.expecting(notIn("field_1", Arrays.asList("xyz", "abc", "123", "foo")))
+    TestCase.expecting(notNullAnd(notIn("field_1", Arrays.asList("xyz", "abc", "123", "foo"))))
         .fromFilter("\"field_1\" NOT IN ('xyz', 'abc', '123', 'foo')")
         .withFieldType(Types.StringType.get())
         .validate();
 
     // integer
-    TestCase.expecting(notIn("field_1", Arrays.asList(1, 2, 3, 4, 5)))
+    TestCase.expecting(notNullAnd(notIn("field_1", Arrays.asList(1, 2, 3, 4, 5))))
         .fromFilter("\"field_1\" NOT IN (1, 2, 3, 4, 5)")
         .withFieldType(Types.IntegerType.get())
         .validate();
+  }
+
+  @Test
+  public void testColumnOnTheRight() {
+    TestCase.expecting(notNullAnd(lessThan("field_1", 10)))
+        .fromFilter("10 > \"field_1\"")
+        .withFieldType(Types.IntegerType.get())
+        .validate();
+
+    TestCase.expecting(notNullAnd(lessThanOrEqual("field_1", 7)))
+        .fromFilter("7 >= \"field_1\"")
+        .withFieldType(Types.IntegerType.get())
+        .validate();
+
+    TestCase.expecting(notNullAnd(notEqual("field_1", 7)))
+        .fromFilter("7 <> \"field_1\"")
+        .withFieldType(Types.IntegerType.get())
+        .validate();
+
+    TestCase.expecting(greaterThan("field_1", 10))
+        .fromFilter("10 < \"field_1\"")
+        .withFieldType(Types.IntegerType.get())
+        .validate();
+
+    TestCase.expecting(greaterThanOrEqual("field_1", 7))
+        .fromFilter("7 <= \"field_1\"")
+        .withFieldType(Types.IntegerType.get())
+        .validate();
+  }
+
+  /** On a column that cannot be null, binding folds the not-null check away. */
+  @Test
+  public void testNotNullFoldsAwayOnRequiredColumns() {
+    Schema schema =
+        new Schema(
+            required(1, "field_1", Types.IntegerType.get()),
+            required(
+                2, "nested", Types.StructType.of(required(3, "field", Types.IntegerType.get()))));
+    List<Pair<String, Expression>> cases =
+        Arrays.asList(
+            Pair.of("\"field_1\" < 30", lessThan("field_1", 30)),
+            Pair.of("\"field_1\" <= 30", lessThanOrEqual("field_1", 30)),
+            Pair.of("\"field_1\" <> 30", notEqual("field_1", 30)),
+            Pair.of("\"field_1\" NOT IN (1, 2)", notIn("field_1", 1, 2)),
+            Pair.of("\"nested\".\"field\" < 30", lessThan("nested.field", 30)));
+
+    for (Pair<String, Expression> pair : cases) {
+      Expression bound = Binder.bind(schema.asStruct(), convert(pair.getLeft(), schema), true);
+      Expression boundWithoutCheck = Binder.bind(schema.asStruct(), pair.getRight(), true);
+      assertEquals(pair.getLeft(), boundWithoutCheck.op(), bound.op());
+      assertTrue(pair.getLeft(), bound.isEquivalentTo(boundWithoutCheck));
+    }
+  }
+
+  /** The not-null check stays when the column or one of its parents is optional. */
+  @Test
+  public void testNotNullKeptOnColumnsThatCanBeNull() {
+    Schema schema =
+        new Schema(
+            optional(1, "field_1", Types.IntegerType.get()),
+            optional(
+                2, "nested", Types.StructType.of(required(3, "field", Types.IntegerType.get()))));
+
+    for (String filter : Arrays.asList("\"field_1\" < 30", "\"nested\".\"field\" < 30")) {
+      Expression bound = Binder.bind(schema.asStruct(), convert(filter, schema), true);
+      assertEquals(filter, Operation.AND, bound.op());
+    }
   }
 
   @Test
@@ -770,7 +869,11 @@ public class FilterUtilsTest {
     }
 
     TestCase withFieldType(Type type) {
-      String fieldName = ((UnboundPredicate<?>) expected).ref().name();
+      Expression predicate = expected;
+      if (expected instanceof And) {
+        predicate = ((And) expected).right();
+      }
+      String fieldName = ((UnboundPredicate<?>) predicate).ref().name();
       this.schema = new Schema(Types.NestedField.required(1, fieldName, type));
       return this;
     }
@@ -792,19 +895,26 @@ public class FilterUtilsTest {
     }
   }
 
+  /** What FilterUtils gives for an operation that Iceberg evaluates to true on null. */
+  private static Expression notNullAnd(UnboundPredicate<?> predicate) {
+    return and(notNull(predicate.ref().name()), predicate);
+  }
+
   private static final Expression IS_NULL = isNull("field_1");
   private static final Expression NOT_NULL = notNull("field_2");
-  private static final Expression LESS_THAN = lessThan("field_3", "xyz");
-  private static final Expression LESS_THAN_OR_EQUAL = lessThanOrEqual("field_4", 123);
+  private static final Expression LESS_THAN = notNullAnd(lessThan("field_3", "xyz"));
+  private static final Expression LESS_THAN_OR_EQUAL = notNullAnd(lessThanOrEqual("field_4", 123));
   private static final Expression GREATER_THAN = greaterThan("field_5", 123.456f);
   private static final Expression GREATER_THAN_OR_EQUAL =
       greaterThanOrEqual("field_6", daysFromDate(LocalDate.parse("2025-05-03")));
   private static final Expression EQUAL =
       equal("field_7", microsFromTime(LocalTime.parse("10:30:05.123")));
   private static final Expression NOT_EQUAL =
-      notEqual("field_8", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123")));
+      notNullAnd(
+          notEqual("field_8", microsFromTimestamp(LocalDateTime.parse("2025-05-03T10:30:05.123"))));
   private static final Expression IN = in("field_9", Arrays.asList("xyz", "abc", "123", "foo"));
-  private static final Expression NOT_IN = notIn("field_10", Arrays.asList(1, 2, 3, 4, 5));
+  private static final Expression NOT_IN =
+      notNullAnd(notIn("field_10", Arrays.asList(1, 2, 3, 4, 5)));
 
   private static final Schema SCHEMA =
       new Schema(

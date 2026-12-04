@@ -23,6 +23,7 @@ import static org.apache.beam.sdk.io.iceberg.IcebergScanConfig.resolveSchema;
 import static org.apache.beam.sdk.io.iceberg.IcebergUtils.icebergSchemaToBeamSchema;
 import static org.apache.beam.sdk.io.iceberg.TestFixtures.createRecord;
 import static org.apache.beam.sdk.util.Preconditions.checkStateNotNull;
+import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.containsInAnyOrder;
@@ -82,6 +83,7 @@ import org.apache.iceberg.deletes.EqualityDeleteWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedFiles;
+import org.apache.iceberg.expressions.Literal;
 import org.apache.iceberg.hadoop.HadoopInputFile;
 import org.apache.iceberg.mapping.MappedField;
 import org.apache.iceberg.mapping.MappedFields;
@@ -460,6 +462,151 @@ public class IcebergIOReadTest {
               assertThat(rows, containsInAnyOrder(expectedRows.toArray()));
               return null;
             });
+
+    testPipeline.run();
+  }
+
+  /**
+   * Under SQL, {@code NOT IN}, {@code <>}, {@code <} and {@code <=} are unknown on a null value, so
+   * the row is left out, also when the column is in a null struct.
+   */
+  @Test
+  public void testFiltersLeaveOutNullRows() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(
+                required(1, "id", Types.LongType.get()),
+                optional(2, "n", Types.LongType.get()),
+                optional(3, "s", Types.StringType.get()),
+                optional(4, "b", Types.BooleanType.get()),
+                optional(
+                    5,
+                    "t",
+                    StructType.of(
+                        optional(6, "c", Types.StringType.get()),
+                        required(7, "r", Types.StringType.get())))),
+            ImmutableSet.of(1));
+    Table table = warehouse.createTable(tableId, schema);
+    List<Record> records =
+        ImmutableList.of(
+            icebergGenericRecord(
+                schema.asStruct(),
+                ImmutableMap.of(
+                    "id",
+                    1L,
+                    "n",
+                    5L,
+                    "s",
+                    "x",
+                    "b",
+                    true,
+                    "t",
+                    ImmutableMap.of("c", "x", "r", "x"))),
+            createRecord(schema, ImmutableMap.of("id", 2L)),
+            icebergGenericRecord(
+                schema.asStruct(),
+                ImmutableMap.of(
+                    "id",
+                    3L,
+                    "n",
+                    7L,
+                    "s",
+                    "a",
+                    "b",
+                    false,
+                    "t",
+                    ImmutableMap.of("c", "a", "r", "a"))),
+            icebergGenericRecord(
+                schema.asStruct(),
+                ImmutableMap.of(
+                    "id", 4L, "n", 8L, "s", "b", "b", true, "t", ImmutableMap.of("r", "b"))));
+    DataFile file = warehouse.writeRecords(testName.getMethodName() + ".parquet", schema, records);
+    table.newFastAppend().appendFile(file).commit();
+    table.refresh();
+    Schema beamSchema = icebergSchemaToBeamSchema(schema);
+    ImmutableMap.Builder<Long, Row> rowsById = ImmutableMap.builder();
+    for (Record record : records) {
+      rowsById.put(
+          (Long) record.getField("id"), IcebergUtils.icebergRecordToBeamRow(beamSchema, record));
+    }
+    Map<Long, Row> rows = rowsById.build();
+
+    // row 2 is null everywhere, t included; row 4 has t.c null in a non-null t
+    Map<String, List<Long>> expectedIds =
+        ImmutableMap.<String, List<Long>>builder()
+            .put("\"n\" NOT IN (7)", ImmutableList.of(1L, 4L))
+            .put("\"n\" NOT IN (7, 8)", ImmutableList.of(1L))
+            .put("\"n\" <> 7", ImmutableList.of(1L, 4L))
+            .put("7 <> \"n\"", ImmutableList.of(1L, 4L))
+            .put("\"n\" < 8", ImmutableList.of(1L, 3L))
+            .put("\"n\" <= 7", ImmutableList.of(1L, 3L))
+            .put("8 > \"n\"", ImmutableList.of(1L, 3L))
+            .put("7 >= \"n\"", ImmutableList.of(1L, 3L))
+            .put("\"s\" NOT IN ('a')", ImmutableList.of(1L, 4L))
+            .put("\"s\" < 'b'", ImmutableList.of(3L))
+            .put("\"b\" NOT IN (FALSE)", ImmutableList.of(1L, 4L))
+            .put("\"t\".\"c\" NOT IN ('a')", ImmutableList.of(1L))
+            .put("\"t\".\"c\" <> 'a'", ImmutableList.of(1L))
+            .put("\"t\".\"r\" <> 'a'", ImmutableList.of(1L, 4L))
+            .build();
+
+    for (Map.Entry<String, List<Long>> entry : expectedIds.entrySet()) {
+      String filter = entry.getKey();
+      IcebergIO.ReadRows read =
+          IcebergIO.readRows(catalogConfig()).from(tableId).withFilter(filter);
+      if (useIncrementalScan) {
+        read = read.withCdc().toSnapshot(table.currentSnapshot().snapshotId());
+      }
+      List<Row> expected = entry.getValue().stream().map(rows::get).collect(Collectors.toList());
+      PAssert.that(filter, testPipeline.apply(filter, read)).containsInAnyOrder(expected);
+    }
+
+    testPipeline.run();
+  }
+
+  /**
+   * Rows of a file written before a column was added read the column's initial default, so a filter
+   * that leaves out nulls keeps them.
+   */
+  @Test
+  public void testNullRejectingFiltersKeepRowsReadWithAnInitialDefault() throws Exception {
+    TableIdentifier tableId =
+        TableIdentifier.of("default", "table" + Long.toString(UUID.randomUUID().hashCode(), 16));
+    org.apache.iceberg.Schema schema =
+        new org.apache.iceberg.Schema(
+            ImmutableList.of(required(1, "id", Types.LongType.get())), ImmutableSet.of(1));
+    Table table =
+        warehouse.createTable(
+            tableId, schema, null, ImmutableMap.of(TableProperties.FORMAT_VERSION, "3"));
+    DataFile before =
+        warehouse.writeRecords(
+            testName.getMethodName() + "-before.parquet",
+            schema,
+            ImmutableList.of(createRecord(schema, ImmutableMap.of("id", 1L))));
+    table.newFastAppend().appendFile(before).commit();
+    table.updateSchema().addColumn("c", Types.StringType.get(), Literal.of("x")).commit();
+    org.apache.iceberg.Schema evolved = table.schema();
+    DataFile after =
+        warehouse.writeRecords(
+            testName.getMethodName() + "-after.parquet",
+            evolved,
+            ImmutableList.of(
+                createRecord(evolved, ImmutableMap.of("id", 2L, "c", "a")),
+                createRecord(evolved, ImmutableMap.of("id", 3L))));
+    table.newFastAppend().appendFile(after).commit();
+    table.refresh();
+    Row defaulted = Row.withSchema(icebergSchemaToBeamSchema(evolved)).addValues(1L, "x").build();
+
+    for (String filter : ImmutableList.of("\"c\" NOT IN ('a')", "\"c\" <> 'a'")) {
+      IcebergIO.ReadRows read =
+          IcebergIO.readRows(catalogConfig()).from(tableId).withFilter(filter);
+      if (useIncrementalScan) {
+        read = read.withCdc().toSnapshot(table.currentSnapshot().snapshotId());
+      }
+      PAssert.that(filter, testPipeline.apply(filter, read)).containsInAnyOrder(defaulted);
+    }
 
     testPipeline.run();
   }
