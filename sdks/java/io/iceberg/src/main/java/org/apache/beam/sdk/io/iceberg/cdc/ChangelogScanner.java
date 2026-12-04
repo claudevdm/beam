@@ -824,6 +824,10 @@ class ChangelogScanner
           throw new NoBoundMetricsException("Could not fetch metric value for column: " + name);
         }
         Object data = checkStateNotNull(Conversions.fromByteBuffer(type, value));
+        // a string bound decodes as a CharBuffer, but the bound's Beam Row needs a String
+        if (data instanceof CharSequence) {
+          data = data.toString();
+        }
         recId.setField(name, data);
       }
       return recId;
