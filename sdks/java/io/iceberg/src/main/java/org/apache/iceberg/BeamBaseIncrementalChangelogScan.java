@@ -43,7 +43,9 @@ import org.apache.iceberg.expressions.ManifestEvaluator;
 import org.apache.iceberg.expressions.Projections;
 import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ContentFileUtil;
+import org.apache.iceberg.util.NaNUtil;
 import org.apache.iceberg.util.Pair;
 import org.apache.iceberg.util.PartitionMap;
 import org.apache.iceberg.util.PartitionSet;
@@ -458,61 +460,79 @@ public class BeamBaseIncrementalChangelogScan
     return Pair.of(fileStatusBySnapshot, globalAffected);
   }
 
+  /**
+   * Keeps the manifests that may hold data files in the affected partitions. Each partition is
+   * matched on the partition fields of its own spec: a partition value, such as a bucket or a
+   * month, is not a value of the source column. A delete only applies to data files of its own
+   * spec.
+   */
   private List<ManifestFile> pruneManifestsByAffectedPartitions(
       List<ManifestFile> manifests, PartitionSet affectedPartitions) {
     if (affectedPartitions.isEmpty()) {
       return manifests;
     }
 
-    Expression affectedExpr = buildAffectedPartitionExpression(affectedPartitions);
-    if (affectedExpr == Expressions.alwaysFalse()) {
+    Map<Integer, Expression> affectedBySpec = Maps.newHashMap();
+    for (Pair<Integer, StructLike> pair : affectedPartitions) {
+      PartitionSpec spec = table().specs().get(pair.first());
+      if (spec == null) {
+        continue;
+      } else if (spec.isUnpartitioned()) {
+        return manifests; // a global delete can apply to any data file
+      }
+      Expression partition = matchPartition(spec, pair.second());
+      Expression earlier = affectedBySpec.get(spec.specId());
+      if (earlier != null) {
+        partition = Expressions.or(earlier, partition);
+      }
+      affectedBySpec.put(spec.specId(), partition);
+    }
+    if (affectedBySpec.isEmpty()) {
       return manifests;
     }
 
     List<ManifestFile> pruned = Lists.newArrayList();
     for (ManifestFile manifest : manifests) {
       PartitionSpec spec = table().specs().get(manifest.partitionSpecId());
+      Expression affected = affectedBySpec.get(manifest.partitionSpecId());
       if (spec == null || spec.isUnpartitioned()) {
         pruned.add(manifest);
-      } else if (manifestOverlapsFilter(manifest, spec, affectedExpr)) {
+      } else if (affected != null && manifestMayHavePartitions(manifest, spec, affected)) {
         pruned.add(manifest);
       }
     }
     return pruned;
   }
 
-  private Expression buildAffectedPartitionExpression(PartitionSet affectedPartitions) {
-    Expression combined = null;
-
-    for (Pair<Integer, StructLike> pair : affectedPartitions) {
-      int specId = pair.first();
-      StructLike partition = pair.second();
-      PartitionSpec spec = table().specs().get(specId);
-      if (spec == null) {
-        continue;
-      } else if (spec.isUnpartitioned()) {
-        return Expressions.alwaysTrue(); // FALLBACK: Global delete exists, include ALL manifests!
+  /** A filter on the spec's partition fields that matches this partition, nulls and NaN too. */
+  private static Expression matchPartition(PartitionSpec spec, StructLike partition) {
+    List<Types.NestedField> fields = spec.partitionType().fields();
+    Expression match = Expressions.alwaysTrue();
+    for (int i = 0; i < fields.size(); i++) {
+      String name = fields.get(i).name();
+      Object value = partition.get(i, Object.class);
+      Expression fieldMatch;
+      if (value == null) {
+        fieldMatch = Expressions.isNull(name);
+      } else if (NaNUtil.isNaN(value)) {
+        fieldMatch = Expressions.isNaN(name);
+      } else {
+        fieldMatch = Expressions.equal(name, value);
       }
-
-      Expression specExpr = null;
-      for (int i = 0; i < spec.fields().size(); i++) {
-        org.apache.iceberg.PartitionField field = spec.fields().get(i);
-        Object value = partition.get(i, Object.class);
-        if (value != null) {
-          String columnName = table().schema().findColumnName(field.sourceId());
-          if (columnName != null) {
-            Expression equalExpr = Expressions.equal(columnName, value);
-            specExpr = (specExpr == null) ? equalExpr : Expressions.and(specExpr, equalExpr);
-          }
-        }
-      }
-
-      if (specExpr != null) {
-        combined = (combined == null) ? specExpr : Expressions.or(combined, specExpr);
-      }
+      match = Expressions.and(match, fieldMatch);
     }
+    return match;
+  }
 
-    return combined != null ? combined : Expressions.alwaysFalse();
+  private boolean manifestMayHavePartitions(
+      ManifestFile manifest, PartitionSpec spec, Expression partitionFilter) {
+    try {
+      return ManifestEvaluator.forPartitionFilter(partitionFilter, spec, isCaseSensitive())
+          .eval(manifest);
+    } catch (Exception e) {
+      // If evaluation fails, be conservative and include the manifest
+      return true;
+    }
   }
 
   /**
