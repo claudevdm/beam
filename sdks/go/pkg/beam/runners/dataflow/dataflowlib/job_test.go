@@ -399,6 +399,77 @@ func TestTranslateWithPipelineHash(t *testing.T) {
 	}
 }
 
+func TestTranslateNamesAIAgent(t *testing.T) {
+	tests := []struct {
+		name             string
+		env              map[string]string
+		templateLocation string
+		// want is the expected agent name; "" means the key must be absent.
+		want string
+	}{
+		{name: "agent submits the job", env: map[string]string{"CLAUDECODE": "1"}, want: "claude_code"},
+		{name: "no agent", want: ""},
+		{name: "switched off variable", env: map[string]string{"CLAUDECODE": "0"}, want: ""},
+		{name: "no text from the environment", env: map[string]string{"AI_AGENT": "alice@example.com"}, want: "other"},
+		{name: "template is built, not submitted", env: map[string]string{"CLAUDECODE": "1"}, templateLocation: "gs://any-location/template", want: ""},
+		{name: "opt out", env: map[string]string{"CLAUDECODE": "1", "DO_NOT_TRACK": "1"}, want: ""},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// The result must not depend on where the test runs (inside an agent
+			// session, for example). An empty value counts as unset.
+			t.Setenv(declaredAgentEnv, "")
+			t.Setenv(optOutEnv, "")
+			for _, c := range aiAgentChecks {
+				t.Setenv(c.envVar, "")
+			}
+			for k, v := range test.env {
+				t.Setenv(k, v)
+			}
+			p := &pipepb.Pipeline{
+				Components: &pipepb.Components{
+					Environments: map[string]*pipepb.Environment{
+						"env1": {
+							Payload: protox.MustEncode(&pipepb.DockerPayload{
+								ContainerImage: "dummy_image",
+							}),
+						},
+					},
+				},
+			}
+			opts := &JobOptions{
+				Name:             "test-job",
+				Project:          "test-project",
+				Region:           "test-region",
+				TemplateLocation: test.templateLocation,
+				Options: runtime.RawOptions{
+					Options: make(map[string]string),
+				},
+			}
+
+			job, err := Translate(context.Background(), p, opts, "worker-url", "model-url", "dummy-hash")
+			if err != nil {
+				t.Fatalf("Translate failed: %v", err)
+			}
+
+			var got map[string]string
+			if err := json.Unmarshal(job.Environment.UserAgent, &got); err != nil {
+				t.Fatalf("Failed to unmarshal UserAgent: %v", err)
+			}
+			agent, present := got["agent.name"]
+			if agent != test.want {
+				t.Errorf("UserAgent[agent.name] = %q, want %q", agent, test.want)
+			}
+			if test.want == "" && present {
+				t.Errorf("UserAgent = %v, want no agent.name key", got)
+			}
+			if got["name"] == "" || got["version"] == "" {
+				t.Errorf("UserAgent = %v, want name and version set", got)
+			}
+		})
+	}
+}
+
 func TestTranslateStreamingWorkerHarnessThreads(t *testing.T) {
 	ctx := context.Background()
 	p := &pipepb.Pipeline{}

@@ -68,6 +68,7 @@ from apache_beam.options.pipeline_options import StandardOptions
 from apache_beam.options.pipeline_options import WorkerOptions
 from apache_beam.portability import common_urns
 from apache_beam.portability.api import beam_runner_api_pb2
+from apache_beam.runners.dataflow.internal import agents
 from apache_beam.runners.dataflow.internal import names
 from apache_beam.runners.internal import names as shared_names
 from apache_beam.runners.pipeline_utils import validate_pipeline_graph
@@ -117,11 +118,19 @@ class Environment(object):
     if self.worker_options.worker_zone:
       self.proto.worker_zone = self.worker_options.worker_zone
     # User agent information.
-    user_agent = Struct(
-        fields={
-            'name': Value(string_value=self._get_python_sdk_name()),
-            'version': Value(string_value=beam_version.__version__)
-        })
+    user_agent_fields = {
+        'name': Value(string_value=self._get_python_sdk_name()),
+        'version': Value(string_value=beam_version.__version__)
+    }
+    # Record the AI coding agent that submits the job, if there is one. A
+    # template is launched later by somebody else, so the agent that built it
+    # says nothing about the jobs made from it.
+    if not self.google_cloud_options.template_location:
+      agent_name = agents.detect_ai_agent()
+      if agent_name:
+        user_agent_fields[agents.AGENT_NAME_KEY] = Value(
+            string_value=agent_name)
+    user_agent = Struct(fields=user_agent_fields)
     self.local = 'localhost' in self.google_cloud_options.dataflow_endpoint
     self._proto_pipeline = proto_pipeline
 

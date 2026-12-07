@@ -67,6 +67,7 @@ import org.apache.beam.runners.dataflow.options.DataflowPipelineDebugOptions;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineOptions;
 import org.apache.beam.runners.dataflow.options.DataflowPipelineWorkerPoolOptions;
 import org.apache.beam.runners.dataflow.options.DataflowStreamingPipelineOptions;
+import org.apache.beam.runners.dataflow.util.AiAgents;
 import org.apache.beam.runners.dataflow.util.DataflowTemplateJob;
 import org.apache.beam.runners.dataflow.util.MonitoringUtil;
 import org.apache.beam.runners.dataflow.util.PackageUtil.StagedFile;
@@ -1475,7 +1476,14 @@ public class DataflowRunner extends PipelineRunner<DataflowPipelineJob> {
         "Unable to submit a job to the Dataflow service with unset version ${pom.version}");
     LOG.info("Dataflow SDK version: {}", version);
 
-    newJob.getEnvironment().setUserAgent((Map) dataflowRunnerInfo.getProperties());
+    // The SDK's properties and, if an AI coding agent submits the job, the agent's name.
+    newJob
+        .getEnvironment()
+        .setUserAgent(
+            AiAgents.jobUserAgent(
+                dataflowRunnerInfo.getProperties(),
+                !isNullOrEmpty(options.getTemplateLocation()),
+                System.getenv()));
     // The Dataflow Service may write to the temporary directory directly, so
     // must be verified.
     if (!isNullOrEmpty(options.getGcpTempLocation())) {

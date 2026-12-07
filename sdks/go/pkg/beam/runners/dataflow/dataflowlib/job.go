@@ -18,6 +18,7 @@ package dataflowlib
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -179,8 +180,9 @@ func Translate(ctx context.Context, p *pipepb.Pipeline, opts *JobOptions, worker
 			FlexResourceSchedulingGoal: opts.FlexRSGoal,
 			ServiceAccountEmail:        opts.ServiceAccountEmail,
 			UserAgent: newMsg(userAgent{
-				Name:    core.SdkName,
-				Version: core.SdkVersion,
+				Name:      core.SdkName,
+				Version:   core.SdkVersion,
+				AgentName: submittingAgent(opts),
 			}),
 			Version: newMsg(version{
 				JobType: apiJobType,
@@ -319,6 +321,16 @@ func currentStateMessage(currentState, jobID string) (bool, string, error) {
 	default:
 		return false, fmt.Sprintf("Job state: %v ...", currentState), nil
 	}
+}
+
+// submittingAgent returns the AI coding agent that submits the job, if there
+// is one. A template is launched later by somebody else, so the agent that
+// built it says nothing about the jobs made from it.
+func submittingAgent(opts *JobOptions) string {
+	if opts.TemplateLocation != "" {
+		return ""
+	}
+	return detectAIAgent(os.LookupEnv)
 }
 
 // NewClient creates a new dataflow client with default application credentials

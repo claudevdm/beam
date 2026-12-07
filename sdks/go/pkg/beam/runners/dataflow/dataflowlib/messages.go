@@ -52,8 +52,9 @@ type pipelineOptions struct {
 //	    "version": "0.6.0.dev"
 //	},
 type userAgent struct {
-	Name    string `json:"name,omitempty"`
-	Version string `json:"version,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Version   string `json:"version,omitempty"`
+	AgentName string `json:"agent.name,omitempty"`
 }
 
 // version models Job/Environment/Version. Example value:

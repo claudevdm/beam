@@ -1397,6 +1397,47 @@ class UtilTest(unittest.TestCase):
           self.assertFalse(template_obj.get('steps'))
           self.assertTrue(template_obj['stepsLocation'])
 
+  def _user_agent_fields(self, extra_args=()):
+    pipeline_options = PipelineOptions(
+        ['--temp_location', 'gs://any-location/temp'] + list(extra_args))
+    env = apiclient.Environment([],
+                                pipeline_options,
+                                '2.0.0',
+                                FAKE_PIPELINE_URL)
+    return dataflow.Environment.pb(env.proto).user_agent.fields
+
+  @mock.patch.dict(os.environ, {'CLAUDECODE': '1'}, clear=True)
+  def test_user_agent_names_ai_agent(self):
+    fields = self._user_agent_fields()
+    self.assertEqual(fields['agent.name'].string_value, 'claude_code')
+    self.assertIn('name', fields)
+    self.assertIn('version', fields)
+
+  @mock.patch.dict(
+      os.environ, {'AI_AGENT': 'alice@example.com'}, clear=True)
+  def test_user_agent_never_carries_text_from_the_environment(self):
+    fields = self._user_agent_fields()
+    self.assertEqual(fields['agent.name'].string_value, 'other')
+
+  @mock.patch.dict(os.environ, {'CLAUDECODE': '0'}, clear=True)
+  def test_user_agent_ignores_switched_off_variable(self):
+    self.assertNotIn('agent.name', self._user_agent_fields())
+
+  @mock.patch.dict(os.environ, {}, clear=True)
+  def test_user_agent_without_ai_agent(self):
+    self.assertNotIn('agent.name', self._user_agent_fields())
+
+  @mock.patch.dict(
+      os.environ, {'CLAUDECODE': '1', 'DO_NOT_TRACK': '1'}, clear=True)
+  def test_user_agent_honors_opt_out(self):
+    self.assertNotIn('agent.name', self._user_agent_fields())
+
+  @mock.patch.dict(os.environ, {'CLAUDECODE': '1'}, clear=True)
+  def test_user_agent_omits_ai_agent_when_building_a_template(self):
+    fields = self._user_agent_fields(
+        ['--template_location', 'gs://any-location/template'])
+    self.assertNotIn('agent.name', fields)
+
   @mock.patch.dict(
       os.environ, {'GOOGLE_CLOUD_UNIVERSE_DOMAIN': 'custom-universe.com'})
   def test_dataflow_endpoint_clean(self):
